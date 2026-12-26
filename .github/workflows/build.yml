@@ -1,0 +1,167 @@
+name: Build Vaultwarden ARM64 (static musl)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream Vaultwarden tag to build (or 'latest')"
+        required: false
+        default: "latest"
+      force:
+        description: "Rebuild even if release already exists"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Daily check; exits immediately (~5s) if latest tag is already built
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vaultwarden-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_build: ${{ steps.resolve.outputs.should_build }}
+    steps:
+      - name: Resolve latest upstream tag
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VER: ${{ github.event.inputs.version || 'latest' }}
+          FORCE: ${{ github.event.inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$INPUT_VER" = "latest" ] || [ -z "$INPUT_VER" ]; then
+            TAG=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/dani-garcia/vaultwarden/releases/latest" \
+              | jq -r '.tag_name')
+          else
+            TAG="$INPUT_VER"
+          fi
+          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "Failed to resolve tag"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved upstream tag: $TAG"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream Vaultwarden (${{ needs.check.outputs.tag }})
+        uses: actions/checkout@v4
+        with:
+          repository: dani-garcia/vaultwarden
+          ref: ${{ needs.check.outputs.tag }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=moby/buildkit:latest
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+
+      - name: Build static ARM64 musl binary + pinned web-vault (SQLite only)
+        uses: docker/bake-action@v6
+        env:
+          DB: sqlite
+          SOURCE_VERSION: ${{ needs.check.outputs.tag }}
+          VW_VERSION: ${{ needs.check.outputs.tag }}
+          SOURCE_REPOSITORY_URL: https://github.com/dani-garcia/vaultwarden
+        with:
+          pull: true
+          source: .
+          files: docker/docker-bake.hcl
+          targets: alpine-arm64
+          set: |
+            *.platform=linux/arm64
+            *.output=type=local,dest=./output
+            *.cache-from=type=gha,scope=vw-arm64-sqlite
+            *.cache-to=type=gha,mode=max,scope=vw-arm64-sqlite
+
+      - name: Verify static aarch64 binary & package artifacts
+        env:
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ls -la ./output
+          [ -f ./output/vaultwarden ] || { echo "Missing ./output/vaultwarden"; exit 1; }
+
+          INFO=$(file -b ./output/vaultwarden)
+          echo "Binary: $INFO"
+          echo "$INFO" | grep -qiE "aarch64|arm64" || { echo "Not ARM64!"; exit 1; }
+          if ! echo "$INFO" | grep -qi "statically linked"; then
+            echo "WARNING: binary is not statically linked!"
+            readelf -l ./output/vaultwarden || true
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp -f ./output/vaultwarden dist/vaultwarden-arm64-musl
+          chmod +x dist/vaultwarden-arm64-musl
+
+          WV_VER="unknown"
+          if [ -d ./output/web-vault ] && [ -f ./output/web-vault/version.json ]; then
+            WV_VER=$(jq -r '.version // "unknown"' ./output/web-vault/version.json)
+            tar -C ./output -czf dist/web-vault.tar.gz web-vault
+            echo "Packaged web-vault $WV_VER"
+          else
+            echo "WARNING: ./output/web-vault missing"
+          fi
+
+          jq -n \
+            --arg vw "$TAG" \
+            --arg wv "$WV_VER" \
+            --arg built "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{vaultwarden_version: $vw, webvault_version: $wv, arch: "aarch64-musl-static", built_at: $built}' \
+            > dist/release-info.json
+
+          (
+            cd dist
+            sha256sum vaultwarden-arm64-musl web-vault.tar.gz release-info.json 2>/dev/null \
+              || sha256sum vaultwarden-arm64-musl release-info.json
+          ) > dist/SHA256SUMS
+
+          cat dist/release-info.json
+          cat dist/SHA256SUMS
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          NOTES="Automated static aarch64-musl build of upstream \`dani-garcia/vaultwarden\` **$TAG** (SQLite only) built on \`ubuntu-24.04-arm\`."
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --repo "${{ github.repository }}" \
+              --title "Vaultwarden $TAG (ARM64 static musl)" \
+              --notes "$NOTES" \
+              --latest
+          fi
